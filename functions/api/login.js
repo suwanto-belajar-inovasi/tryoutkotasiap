@@ -7,8 +7,8 @@ export async function onRequestPost(context) {
     const { username, password, tglLahir } = await request.json();
 
     const result = await turso.execute({
-      sql: "SELECT ID, Nama, Username, Role, Sekolah, Kelas, TglLahir, Sesi, StatusApproval, KuotaSiswa, NoHP FROM Users WHERE Username = ? AND CAST(Password AS TEXT) = ?",
-      args: [username || '', password || '']
+      sql: "SELECT ID, MadrasahID, Nama, Username, Role, Sekolah, Kelas, TglLahir, Sesi, StatusApproval, KuotaSiswa, NoHP FROM Users WHERE Username = ? AND CAST(Password AS TEXT) = ?",
+      args: [String(username || '').trim(), String(password || '').trim()]
     });
 
     if (result.rows.length > 0) {
@@ -23,16 +23,17 @@ export async function onRequestPost(context) {
         }
       }
 
+      const madrasahId = user.MadrasahID || user.Sekolah || 'MDR-UNKNOWN';
       const token = await signToken(
-        { id: user.ID, role: user.Role },
+        { id: user.ID, role, madrasahId, sekolah: user.Sekolah || '' },
         env.JWT_SECRET || 'rahasia_super_aman_cbt_123'
       );
 
       return jsonResponse({
         status: 'success',
-        data: user,
-        token: token,
-        logo: 'https://lh3.googleusercontent.com/d/1VJINoN5yi1uc1pRZ5SPrM19gIS2iPhQh'
+        data: { ...user, MadrasahID: madrasahId },
+        token,
+        logo: 'https://lh3.googleusercontent.com/d/1SCvmdQxuqmX_f0gBaYt0Ob53Tws97Hnq'
       });
     }
 
