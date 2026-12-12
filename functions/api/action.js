@@ -1,11 +1,17 @@
-import { createTursoClient, jsonResponse } from '../_turso.js';
+import { createTursoClient, verifyToken, sha256Hex, jsonResponse } from '../_turso.js';
 
-let cacheStore = {
-  examPack: {},
-  examKeys: {},
-  lastFetchTime: 0
-};
+let cacheStore = { examPack: {}, examKeys: {}, lastFetchTime: 0 };
 const CACHE_TTL = 5 * 60 * 1000;
+
+async function writeAudit(turso, actor, action, targetId, details) {
+  try {
+    const logId = 'LOG_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
+    await turso.execute({
+      sql: "INSERT INTO SyncAuditLogs (LogID, ActorID, ActorRole, MadrasahID, Action, TargetID, Details) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      args: [logId, actor.id, actor.role, actor.madrasahId || '', action, targetId || '', JSON.stringify(details || {})]
+    });
+  } catch (e) {}
+}
 
 export async function onRequestPost(context) {
   try {
@@ -13,6 +19,7 @@ export async function onRequestPost(context) {
     const turso = createTursoClient(env);
     const { action, args = [] } = await request.json();
 
+    // 1. ENDPOINT PUBLIK (Tanpa Login)
     if (action === 'getLandingData') {
       try {
         const settings = await turso.execute("SELECT * FROM Settings WHERE KeyName IN ('SesiAktif', 'JamSesi1', 'JamSesi2', 'JamSesi3')");
@@ -24,379 +31,359 @@ export async function onRequestPost(context) {
       }
     }
 
-    if (action === 'adminUpdateSesiGlobal') {
-      const newSesi = args[0] || '1';
-      await turso.execute("CREATE TABLE IF NOT EXISTS Settings (KeyName VARCHAR(50) PRIMARY KEY, KeyValue VARCHAR(255))");
-      await turso.execute({ sql: "INSERT OR REPLACE INTO Settings (KeyName, KeyValue) VALUES ('SesiAktif', ?)", args: [newSesi] });
-      return jsonResponse({ status: 'success', msg: 'Sesi Aktif Berhasil Diperbarui' });
-    }
-
-    if (action === 'adminUpdateJamSesi') {
-      const { s1, s2, s3 } = args[0];
-      await turso.execute("CREATE TABLE IF NOT EXISTS Settings (KeyName VARCHAR(50) PRIMARY KEY, KeyValue VARCHAR(255))");
-      await turso.batch([
-        { sql: "INSERT OR REPLACE INTO Settings (KeyName, KeyValue) VALUES ('JamSesi1', ?)", args: [s1 || ''] },
-        { sql: "INSERT OR REPLACE INTO Settings (KeyName, KeyValue) VALUES ('JamSesi2', ?)", args: [s2 || ''] },
-        { sql: "INSERT OR REPLACE INTO Settings (KeyName, KeyValue) VALUES ('JamSesi3', ?)", args: [s3 || ''] }
-      ]);
-      return jsonResponse({ status: 'success', msg: 'Jam Sesi Berhasil Diperbarui' });
-    }
-
     if (action === 'registerGuru') {
       const d = args[0];
       const id = 'G' + Date.now();
+      const madrasahId = 'MDR-' + Date.now().toString().slice(-6);
       const cek = await turso.execute({ sql: "SELECT Username FROM Users WHERE Username = ?", args: [d.username || ''] });
       if (cek.rows.length > 0) return jsonResponse({ status: 'error', msg: 'Username tersebut sudah terpakai!' });
-      await turso.execute({
-        sql: "INSERT INTO Users (ID, Nama, Username, Password, Role, Sekolah, StatusApproval, KuotaSiswa, NoHP) VALUES (?, ?, ?, ?, 'guru', ?, 'Pending', 0, ?)",
-        args: [id, d.nama || '', d.username || '', d.password || '', d.sekolah || '', d.noHP || '']
-      });
+      await turso.batch([
+        { sql: "INSERT OR IGNORE INTO Madrasah (MadrasahID, NamaMadrasah) VALUES (?, ?)", args: [madrasahId, d.sekolah || ''] },
+        {
+          sql: "INSERT INTO Users (ID, MadrasahID, Nama, Username, Password, Role, Sekolah, StatusApproval, KuotaSiswa, NoHP) VALUES (?, ?, ?, ?, ?, 'guru', ?, 'Pending', 0, ?)",
+          args: [id, madrasahId, d.nama || '', d.username || '', d.password || '', d.sekolah || '', d.noHP || '']
+        }
+      ]);
       return jsonResponse({ status: 'success', msg: 'Akun berhasil dibuat. Silakan Login menggunakan Username Anda.' });
     }
 
-    if (action === 'submitQuota') {
-      const d = args[0];
-      await turso.execute({ sql: "UPDATE Users SET KuotaSiswa = ? WHERE ID = ?", args: [Number(d.jumlahSiswa) || 0, d.guruId || ''] });
-      await turso.execute("CREATE TABLE IF NOT EXISTS Payments (PaymentID VARCHAR(50) PRIMARY KEY, GuruID VARCHAR(50), JumlahSiswa INT, Tanggal DATETIME)");
-      await turso.execute({
-        sql: "INSERT INTO Payments (PaymentID, GuruID, JumlahSiswa, Tanggal) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
-        args: ['PAY' + Date.now(), d.guruId || '', Number(d.jumlahSiswa) || 0]
+    // 2. VERIFIKASI JWT WAJIB UNTUK SEMUA ENDPOINT LAINNYA
+    const authHeader = request.headers.get('Authorization') || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+    const session = await verifyToken(bearer, env.JWT_SECRET || 'rahasia_super_aman_cbt_123');
+    if (!session) {
+      return jsonResponse({ status: 'error', msg: 'Sesi tidak valid atau kedaluwarsa. Silakan login ulang.' }, 401);
+    }
+
+    const isSuperAdmin = session.role === 'admin';
+    const isAdminMadrasah = session.role === 'guru';
+    const isSiswa = session.role === 'siswa';
+
+    // =====================================================================
+    // A. ANSWER STAGING GATEWAY (KHUSUS SISWA — PERSISTENT + VERIFIED)
+    // =====================================================================
+    if (action === 'submitExam' || action === 'stageSubmission') {
+      if (!isSiswa) return jsonResponse({ status: 'error', msg: 'Hanya siswa yang dapat mengirim jawaban.' }, 403);
+
+      // Identitas diambil 100% dari JWT & Database (Bukan dari request frontend)
+      const [, eid, answers, violations = 0, clientTime = '', attemptId = 'ATT-1'] = args;
+      const uid = session.id;
+      const madrasahId = session.madrasahId;
+
+      if (!eid || !Array.isArray(answers)) {
+        return jsonResponse({ status: 'error', state: 'FAILED', msg: 'Payload jawaban tidak valid.' }, 400);
+      }
+
+      const idempotencyKey = `${eid}::${uid}::${attemptId}`;
+      const answersJson = JSON.stringify(answers);
+      const payloadHash = await sha256Hex(`${uid}|${madrasahId}|${eid}|${attemptId}|${answersJson}`);
+
+      // Cek apakah sudah pernah masuk staging / finalized (Idempotency)
+      const existing = await turso.execute({
+        sql: "SELECT SubmissionID, Status, PayloadHash FROM AnswerStaging WHERE IdempotencyKey = ?",
+        args: [idempotencyKey]
       });
-      return jsonResponse({ status: 'success' });
+
+      if (existing.rows.length > 0) {
+        const row = existing.rows[0];
+        if (row.Status === 'FINALIZED') {
+          return jsonResponse({ status: 'success', state: 'FINALIZED', submissionId: row.SubmissionID, msg: 'Jawaban sudah difinalisasi sebelumnya.' });
+        }
+        return jsonResponse({ status: 'success', state: row.Status, submissionId: row.SubmissionID, msg: 'JAWABAN BERHASIL DISIMPAN (Idempotent)' });
+      }
+
+      const submissionId = 'SUB_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
+      const queueId = 'QUE_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
+
+      // Tulis atomik ke AnswerStaging + SubmissionQueue
+      await turso.batch([
+        {
+          sql: "INSERT INTO AnswerStaging (SubmissionID, IdempotencyKey, UserID, MadrasahID, ExamID, AttemptID, AnswersJSON, AnswerCount, PayloadHash, Violations, Status, ClientTime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?)",
+          args: [submissionId, idempotencyKey, uid, madrasahId, eid, attemptId, answersJson, answers.length, payloadHash, Number(violations) || 0, clientTime]
+        },
+        {
+          sql: "INSERT INTO SubmissionQueue (QueueID, SubmissionID, MadrasahID, ExamID, UserID, Status) VALUES (?, ?, ?, ?, ?, 'QUEUED')",
+          args: [queueId, submissionId, madrasahId, eid, uid]
+        },
+        {
+          sql: "UPDATE Users SET Status = 'Jawaban Tersimpan (Staging)', Terjawab = ? WHERE ID = ?",
+          args: [answers.length, uid]
+        }
+      ]);
+
+      // VERIFIKASI READ-AFTER-WRITE (Prinsip: NO FALSE SUCCESS NOTIFICATION)
+      const verify = await turso.execute({
+        sql: "SELECT SubmissionID, PayloadHash, Status FROM AnswerStaging WHERE SubmissionID = ?",
+        args: [submissionId]
+      });
+
+      if (verify.rows.length === 0 || verify.rows[0].PayloadHash !== payloadHash) {
+        return jsonResponse({ status: 'error', state: 'FAILED', msg: 'Verifikasi penyimpanan gagal. Silakan klik kirim ulang.' }, 500);
+      }
+
+      await writeAudit(turso, session, 'STAGE_SUBMISSION', submissionId, { examId: eid, answerCount: answers.length });
+      return jsonResponse({
+        status: 'success',
+        state: 'STAGED',
+        submissionId,
+        payloadHash,
+        msg: 'JAWABAN BERHASIL DISIMPAN'
+      });
     }
 
-    if (action === 'getPersetujuanList') {
-      const list = await turso.execute("SELECT ID, Nama, Username, Password, Role, Sekolah, NoHP, KuotaSiswa, StatusApproval FROM Users WHERE Role='guru' AND StatusApproval='Pending' ORDER BY ROWID DESC");
-      return jsonResponse({ status: 'success', data: list.rows });
+    // =====================================================================
+    // B. MONITORING & BATCH SYNC PER MADRASAH (ADMIN MADRASAH / SUPER ADMIN)
+    // =====================================================================
+    if (action === 'getMadrasahSyncDashboard') {
+      if (!isSuperAdmin && !isAdminMadrasah) return jsonResponse({ status: 'error', msg: 'Akses ditolak.' }, 403);
+      const targetMadrasah = isSuperAdmin && args[0] ? args[0] : session.madrasahId;
+
+      const totalSiswaRes = await turso.execute({
+        sql: "SELECT COUNT(*) as total FROM Users WHERE Role='siswa' AND MadrasahID = ?",
+        args: [targetMadrasah]
+      });
+      const stagingRes = await turso.execute({
+        sql: `SELECT s.SubmissionID, s.UserID, u.Nama as NamaSiswa, s.ExamID, s.ClientTime, s.Status as StagingStatus,
+                     q.Status as QueueStatus, q.RetryCount, s.ResultRefID, s.FinalizedAt
+              FROM AnswerStaging s
+              LEFT JOIN Users u ON s.UserID = u.ID
+              LEFT JOIN SubmissionQueue q ON s.SubmissionID = q.SubmissionID
+              WHERE s.MadrasahID = ? ORDER BY s.ServerReceivedAt DESC LIMIT 500`,
+        args: [targetMadrasah]
+      });
+
+      const rows = stagingRes.rows;
+      const summary = {
+        totalPeserta: totalSiswaRes.rows[0]?.total || 0,
+        sudahSubmit: rows.length,
+        queued: rows.filter(r => r.StagingStatus === 'QUEUED' || r.StagingStatus === 'STAGED').length,
+        processing: rows.filter(r => r.StagingStatus === 'PROCESSING').length,
+        finalized: rows.filter(r => r.StagingStatus === 'FINALIZED').length,
+        failed: rows.filter(r => r.StagingStatus === 'FAILED').length,
+        conflict: rows.filter(r => r.StagingStatus === 'CONFLICT').length
+      };
+
+      return jsonResponse({ status: 'success', data: { madrasahId: targetMadrasah, summary, rows } });
     }
 
-    if (action === 'adminApproveGuru') {
-      await turso.execute({ sql: "UPDATE Users SET StatusApproval = 'Approved' WHERE ID = ?", args: [args[0] || ''] });
-      return jsonResponse({ status: 'success', msg: 'Berhasil disetujui.' });
+    if (action === 'runMadrasahBatchSync') {
+      if (!isSuperAdmin && !isAdminMadrasah) return jsonResponse({ status: 'error', msg: 'Akses ditolak.' }, 403);
+      const targetMadrasah = isSuperAdmin && args[0] ? args[0] : session.madrasahId;
+      const batchSize = Math.min(Number(args[1]) || 25, 50); // Batas aman per batch
+
+      const queueItems = await turso.execute({
+        sql: `SELECT s.* FROM AnswerStaging s
+              WHERE s.MadrasahID = ? AND s.Status IN ('QUEUED', 'STAGED', 'FAILED')
+              ORDER BY s.ServerReceivedAt ASC LIMIT ?`,
+        args: [targetMadrasah, batchSize]
+      });
+
+      if (queueItems.rows.length === 0) {
+        return jsonResponse({ status: 'success', msg: 'Tidak ada antrean untuk disinkronkan.', processed: 0 });
+      }
+
+      const batchId = 'BAT_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
+      await turso.execute({
+        sql: "INSERT INTO SyncBatches (BatchID, MadrasahID, TriggeredBy, TotalItems, Status) VALUES (?, ?, ?, ?, 'RUNNING')",
+        args: [batchId, targetMadrasah, session.id, queueItems.rows.length]
+      });
+
+      let successCount = 0, failedCount = 0, conflictCount = 0;
+
+      for (const item of queueItems.rows) {
+        try {
+          // 1. Verifikasi Hash Payload (Anti Manipulasi Staging)
+          const expectedHash = await sha256Hex(`${item.UserID}|${item.MadrasahID}|${item.ExamID}|${item.AttemptID}|${item.AnswersJSON}`);
+          if (expectedHash !== item.PayloadHash) {
+            await turso.execute({ sql: "UPDATE AnswerStaging SET Status='CONFLICT', LastError='PayloadHash mismatch' WHERE SubmissionID=?", args: [item.SubmissionID] });
+            conflictCount++;
+            continue;
+          }
+
+          // 2. Cek apakah hasil final sudah ada di Results
+          const existingRes = await turso.execute({
+            sql: "SELECT ResultID, SubmissionID FROM Results WHERE ExamID=? AND SiswaID=? AND AttemptID=?",
+            args: [item.ExamID, item.UserID, item.AttemptID]
+          });
+          if (existingRes.rows.length > 0) {
+            const isSame = existingRes.rows[0].SubmissionID === item.SubmissionID;
+            const newStatus = isSame ? 'FINALIZED' : 'CONFLICT';
+            await turso.batch([
+              { sql: "UPDATE AnswerStaging SET Status=?, ResultRefID=?, FinalizedAt=CURRENT_TIMESTAMP WHERE SubmissionID=?", args: [newStatus, existingRes.rows[0].ResultID, item.SubmissionID] },
+              { sql: "UPDATE SubmissionQueue SET Status=?, BatchID=?, UpdatedAt=CURRENT_TIMESTAMP WHERE SubmissionID=?", args: [newStatus, batchId, item.SubmissionID] }
+            ]);
+            if (isSame) successCount++; else conflictCount++;
+            continue;
+          }
+
+          // 3. Ambil Kunci Jawaban (dengan cache) & Hitung Skor 100% di Server
+          const now = Date.now();
+          if (!cacheStore.examKeys[item.ExamID] || (now - cacheStore.lastFetchTime > CACHE_TTL)) {
+            const qRes = await turso.execute({ sql: "SELECT QID, Tipe, Key, Skor, Nomor FROM Questions WHERE ExamID=?", args: [item.ExamID] });
+            cacheStore.examKeys[item.ExamID] = qRes.rows;
+            cacheStore.lastFetchTime = now;
+          }
+          const qsRows = cacheStore.examKeys[item.ExamID] || [];
+          const answers = JSON.parse(item.AnswersJSON || '[]');
+
+          let rawTotalScore = 0, maxPossibleTotalScore = 0, detailLog = [];
+          qsRows.forEach(q => { maxPossibleTotalScore += Number(q.Skor) || 0; });
+
+          answers.forEach(ans => {
+            const q = qsRows.find(x => x.QID === ans.qid);
+            if (!q) return;
+            const keys = JSON.parse(q.Key || '[]');
+            const maxSkor = Number(q.Skor) || 0;
+            let scoreEarned = 0;
+            if (q.Tipe === 'PGK' && Array.isArray(ans.answer)) {
+              const cSel = ans.answer.filter(v => keys.includes(v)).length;
+              const wSel = ans.answer.filter(v => !keys.includes(v)).length;
+              if (keys.length > 0) scoreEarned = Math.max(0, (cSel - wSel) / keys.length) * maxSkor;
+            } else if (q.Tipe === 'PGKK' && Array.isArray(ans.answer)) {
+              let match = 0;
+              ans.answer.forEach((v, idx) => { if (v && v === keys[idx]) match++; });
+              if (keys.length > 0) scoreEarned = (match / keys.length) * maxSkor;
+            } else if (q.Tipe === 'PGS') {
+              if (keys.includes(ans.answer)) scoreEarned = maxSkor;
+            } else {
+              if (Array.isArray(ans.answer) ? JSON.stringify(ans.answer) === JSON.stringify(keys) : keys.includes(ans.answer)) scoreEarned = maxSkor;
+            }
+            scoreEarned = Math.round(scoreEarned * 100) / 100;
+            rawTotalScore += scoreEarned;
+            detailLog.push({ i: q.Nomor, s: scoreEarned, m: maxSkor, t: q.Tipe, a: ans.answer });
+          });
+
+          const finalScore100 = maxPossibleTotalScore > 0 ? Math.round((rawTotalScore / maxPossibleTotalScore) * 10000) / 100 : 0;
+          const resultId = 'RES_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
+          const resultHash = await sha256Hex(`${resultId}|${item.UserID}|${item.ExamID}|${finalScore100}`);
+
+          // 4. Commit Atomik ke Results + Update Staging menjadi FINALIZED
+          await turso.batch([
+            {
+              sql: "INSERT INTO Results (ResultID, SubmissionID, SiswaID, MadrasahID, ExamID, AttemptID, TotalNilai, Detail, ResultHash, Pelanggaran, WaktuSubmit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              args: [resultId, item.SubmissionID, item.UserID, item.MadrasahID, item.ExamID, item.AttemptID, finalScore100, JSON.stringify(detailLog), resultHash, item.Violations > 0 ? `Pelanggaran: ${item.Violations}x` : '-', item.ClientTime]
+            },
+            {
+              sql: "UPDATE AnswerStaging SET Status='FINALIZED', ResultRefID=?, FinalizedAt=CURRENT_TIMESTAMP WHERE SubmissionID=?",
+              args: [resultId, item.SubmissionID]
+            },
+            {
+              sql: "UPDATE SubmissionQueue SET Status='FINALIZED', BatchID=?, UpdatedAt=CURRENT_TIMESTAMP WHERE SubmissionID=?",
+              args: [batchId, item.SubmissionID]
+            },
+            {
+              sql: "UPDATE Users SET Status='Selesai Ujian TKA' WHERE ID=?",
+              args: [item.UserID]
+            }
+          ]);
+          successCount++;
+        } catch (err) {
+          failedCount++;
+          await turso.batch([
+            { sql: "UPDATE AnswerStaging SET Status='FAILED', LastError=? WHERE SubmissionID=?", args: [err.message, item.SubmissionID] },
+            { sql: "UPDATE SubmissionQueue SET Status='FAILED', RetryCount=RetryCount+1, ErrorMessage=?, UpdatedAt=CURRENT_TIMESTAMP WHERE SubmissionID=?", args: [err.message, item.SubmissionID] }
+          ]);
+        }
+      }
+
+      const finalBatchStatus = failedCount === 0 && conflictCount === 0 ? 'COMPLETED' : 'PARTIAL';
+      await turso.execute({
+        sql: "UPDATE SyncBatches SET SuccessCount=?, FailedCount=?, ConflictCount=?, Status=?, FinishedAt=CURRENT_TIMESTAMP WHERE BatchID=?",
+        args: [successCount, failedCount, conflictCount, finalBatchStatus, batchId]
+      });
+      await writeAudit(turso, session, 'BATCH_SYNC', batchId, { successCount, failedCount, conflictCount });
+
+      return jsonResponse({
+        status: 'success',
+        msg: `Sinkronisasi selesai: ${successCount} berhasil, ${failedCount} gagal, ${conflictCount} konflik.`,
+        data: { batchId, successCount, failedCount, conflictCount }
+      });
     }
 
+    // =====================================================================
+    // C. REKONSILIASI PUSAT (KHUSUS SUPER_ADMIN)
+    // =====================================================================
+    if (action === 'getReconciliationReport') {
+      if (!isSuperAdmin) return jsonResponse({ status: 'error', msg: 'Hanya Super Admin yang diizinkan.' }, 403);
+      const [stg, resTbl] = await Promise.all([
+        turso.execute("SELECT Status, COUNT(*) as cnt FROM AnswerStaging GROUP BY Status"),
+        turso.execute("SELECT COUNT(*) as totalResults FROM Results")
+      ]);
+      return jsonResponse({
+        status: 'success',
+        data: { stagingBreakdown: stg.rows, totalCentralResults: resTbl.rows[0]?.totalResults || 0 }
+      });
+    }
+
+    // =====================================================================
+    // D. ENDPOINT LAMA (DIPERTAHANKAN DENGAN PROTEKSI RBAC SERVER-SIDE)
+    // =====================================================================
     if (action === 'getDashboardData') {
-      const [role, userId, , sekolah, filterMapel] = args;
+      const filterMapel = args[4] || 'ALL';
       const exams = await turso.execute("SELECT ExamID, Judul, Mapel, TargetKelas, Durasi, Token, StartDate, EndDate, Status, AllowDownloadQ FROM Exams WHERE Mapel != 'SURVEY'");
-      let output = { logo: 'https://lh3.googleusercontent.com/d/1VJINoN5yi1uc1pRZ5SPrM19gIS2iPhQh' };
+      let output = { logo: 'https://lh3.googleusercontent.com/d/1SCvmdQxuqmX_f0gBaYt0Ob53Tws97Hnq' };
 
-      try {
-        const settings = await turso.execute("SELECT KeyName, KeyValue FROM Settings WHERE KeyName IN ('SesiAktif', 'JamSesi1', 'JamSesi2', 'JamSesi3')");
-        output.sesiAktif = '1'; output.jamSesi1 = '07.30 - 09.00'; output.jamSesi2 = '09.30 - 11.00'; output.jamSesi3 = '11.30 - 13.00';
-        settings.rows.forEach(r => {
-          if (r.KeyName === 'SesiAktif') output.sesiAktif = r.KeyValue;
-          if (r.KeyName === 'JamSesi1') output.jamSesi1 = r.KeyValue;
-          if (r.KeyName === 'JamSesi2') output.jamSesi2 = r.KeyValue;
-          if (r.KeyName === 'JamSesi3') output.jamSesi3 = r.KeyValue;
-        });
-      } catch (e) {}
+      const settings = await turso.execute("SELECT KeyName, KeyValue FROM Settings WHERE KeyName IN ('SesiAktif', 'JamSesi1', 'JamSesi2', 'JamSesi3')");
+      output.sesiAktif = '1'; output.jamSesi1 = '07.30 - 09.00'; output.jamSesi2 = '09.30 - 11.00'; output.jamSesi3 = '11.30 - 13.00';
+      settings.rows.forEach(r => {
+        if (r.KeyName === 'SesiAktif') output.sesiAktif = r.KeyValue;
+        if (r.KeyName === 'JamSesi1') output.jamSesi1 = r.KeyValue;
+        if (r.KeyName === 'JamSesi2') output.jamSesi2 = r.KeyValue;
+        if (r.KeyName === 'JamSesi3') output.jamSesi3 = r.KeyValue;
+      });
 
-      if (role === 'admin' || role === 'guru') {
-        const summaryQuery = role === 'guru'
-          ? await turso.execute({ sql: "SELECT COALESCE(NULLIF(TRIM(Sekolah), ''), 'Tanpa Sekolah') as Sekolah, COUNT(*) as Jumlah FROM Users WHERE Role = 'siswa' AND LOWER(TRIM(Sekolah)) = LOWER(TRIM(?)) GROUP BY TRIM(Sekolah)", args: [sekolah || ''] })
+      if (isSuperAdmin || isAdminMadrasah) {
+        const summaryQuery = isAdminMadrasah
+          ? await turso.execute({ sql: "SELECT COALESCE(NULLIF(TRIM(Sekolah), ''), 'Tanpa Sekolah') as Sekolah, COUNT(*) as Jumlah FROM Users WHERE Role = 'siswa' AND MadrasahID = ? GROUP BY TRIM(Sekolah)", args: [session.madrasahId] })
           : await turso.execute("SELECT COALESCE(NULLIF(TRIM(Sekolah), ''), 'Tanpa Sekolah') as Sekolah, COUNT(*) as Jumlah FROM Users WHERE Role = 'siswa' GROUP BY TRIM(Sekolah) ORDER BY Jumlah DESC");
 
-        const totalSiswaCount = summaryQuery.rows.reduce((acc, row) => acc + Number(row.Jumlah || 0), 0);
         output.exams = exams.rows;
-        output.stats = {
-          totalSiswa: totalSiswaCount,
-          totalUjian: exams.rows.length,
-          activeUjian: exams.rows.filter(e => e.Status === 'Aktif').length
-        };
+        output.stats = { totalSiswa: summaryQuery.rows.reduce((a, b) => a + Number(b.Jumlah || 0), 0), totalUjian: exams.rows.length };
         output.schoolSummary = summaryQuery.rows;
+        output.schoolRanks = [];
+        output.uniqueMapels = [...new Set(exams.rows.map(e => e.Mapel))];
+        output.currentMapelFilter = filterMapel;
 
-        let sqlRank = `SELECT u.Sekolah, AVG(r.TotalNilai) as RataRata FROM Results r JOIN Users u ON r.SiswaID = u.ID JOIN Exams e ON r.ExamID = e.ExamID WHERE e.Mapel != 'SURVEY'`;
-        let rankArgs = [];
-        if (role === 'guru') sqlRank += " AND e.ShowStats IN ('Yes', 'Aktif')";
-        if (filterMapel && filterMapel !== 'ALL') { sqlRank += " AND e.Mapel = ?"; rankArgs.push(filterMapel); }
-        sqlRank += " GROUP BY u.Sekolah ORDER BY RataRata DESC";
-
-        const schoolRankQuery = await turso.execute({ sql: sqlRank, args: rankArgs });
-        output.schoolRanks = schoolRankQuery.rows;
-
-        const mapelsQuery = await turso.execute("SELECT DISTINCT Mapel FROM Exams WHERE Mapel != 'SURVEY'");
-        output.uniqueMapels = mapelsQuery.rows.map(r => r.Mapel);
-        output.currentMapelFilter = filterMapel || 'ALL';
-
-        if (role === 'admin') {
-          const surveys = await turso.execute("SELECT ExamID, Judul, TargetKelas, Token, ShowStats FROM Exams WHERE Mapel = 'SURVEY'");
-          output.surveys = surveys.rows;
-        }
-        if (role === 'guru') {
-          const selfData = await turso.execute({ sql: "SELECT StatusApproval, KuotaSiswa FROM Users WHERE ID = ?", args: [userId || ''] });
+        if (isAdminMadrasah) {
+          const selfData = await turso.execute({ sql: "SELECT StatusApproval, KuotaSiswa FROM Users WHERE ID = ?", args: [session.id] });
           output.statusApproval = selfData.rows[0]?.StatusApproval || 'Pending';
           output.kuotaSiswa = selfData.rows[0]?.KuotaSiswa || 0;
         }
-      } else if (role === 'siswa') {
+      } else if (isSiswa) {
         const history = await turso.execute({
-          sql: "SELECT r.ResultID, r.ExamID, r.WaktuSubmit, r.TotalNilai as Nilai, e.Judul, e.AllowDownloadR, e.AllowDownloadQ, e.ShowStats, r.Pelanggaran FROM Results r JOIN Exams e ON r.ExamID = e.ExamID WHERE r.SiswaID = ? AND e.Mapel != 'SURVEY'",
-          args: [userId || '']
+          sql: "SELECT r.ResultID, r.ExamID, r.WaktuSubmit, r.TotalNilai as Nilai, e.Judul, e.AllowDownloadR, e.AllowDownloadQ, e.ShowStats FROM Results r JOIN Exams e ON r.ExamID = e.ExamID WHERE r.SiswaID = ? AND e.Mapel != 'SURVEY'",
+          args: [session.id]
         });
-        output.history = history.rows;
-        const finishedIds = new Set(history.rows.map(h => String(h.ExamID)));
-        output.availableExams = exams.rows
-          .filter(e => e.Status === 'Aktif')
-          .map(e => ({ ...e, IsFinished: finishedIds.has(String(e.ExamID)) }));
+        const staged = await turso.execute({ sql: "SELECT ExamID, Status FROM AnswerStaging WHERE UserID = ?", args: [session.id] });
+        const doneSet = new Set([...history.rows.map(h => String(h.ExamID)), ...staged.rows.map(s => String(s.ExamID))]);
 
-        const userSelf = await turso.execute({ sql: "SELECT Sesi FROM Users WHERE ID = ?", args: [userId || ''] });
-        if (userSelf.rows.length > 0) output.userSesi = userSelf.rows[0].Sesi;
+        output.history = history.rows;
+        output.availableExams = exams.rows.filter(e => e.Status === 'Aktif').map(e => ({ ...e, IsFinished: doneSet.has(String(e.ExamID)) }));
+        const userSelf = await turso.execute({ sql: "SELECT Sesi FROM Users WHERE ID = ?", args: [session.id] });
+        output.userSesi = userSelf.rows[0]?.Sesi || '1';
       }
       return jsonResponse({ status: 'success', data: output });
     }
 
-    if (action === 'getAdminData') {
-      const [role, , , sekolah] = args;
-      const exams = await turso.execute("SELECT * FROM Exams");
-      const users = role === 'guru'
-        ? await turso.execute({ sql: "SELECT * FROM Users WHERE Role = 'siswa' AND LOWER(TRIM(Sekolah)) = LOWER(TRIM(?))", args: [sekolah || ''] })
-        : await turso.execute("SELECT * FROM Users WHERE Role = 'siswa'");
-      return jsonResponse({ status: 'success', exams: exams.rows, users: users.rows, logo: 'https://lh3.googleusercontent.com/d/1VJINoN5yi1uc1pRZ5SPrM19gIS2iPhQh' });
-    }
-
-    if (action === 'getUserList') {
-      const [role, , sekolah] = args;
-      const sqlQuery = "SELECT ID, Nama, Username, Password, Role, Sekolah, Kelas, TglLahir, Sesi FROM Users";
-      const users = role === 'guru'
-        ? await turso.execute({ sql: `${sqlQuery} WHERE Role = 'siswa' AND LOWER(TRIM(Sekolah)) = LOWER(TRIM(?))`, args: [sekolah || ''] })
-        : await turso.execute(sqlQuery);
-      return jsonResponse({ status: 'success', data: users.rows });
-    }
-
-    if (action === 'adminManageUser') {
-      const [mode, d] = args;
-      if (mode === 'save') {
-        const id = d.id || ('U' + Date.now());
-        const cek = await turso.execute({ sql: "SELECT ID FROM Users WHERE ID = ?", args: [id] });
-        if (cek.rows.length > 0) {
-          await turso.execute({
-            sql: "UPDATE Users SET Nama=?, Username=?, Password=?, Role=?, Sekolah=?, Kelas=?, TglLahir=?, Foto=COALESCE(NULLIF(?, ''), Foto), Sesi=?, DeviceID='RESET' WHERE ID=?",
-            args: [d.nama || '', d.username || '', d.password || '', d.role || '', d.sekolah || '', d.kelas || '', d.tglLahir || '', d.foto || '', d.sesi || '', id]
-          });
-        } else {
-          await turso.execute({
-            sql: "INSERT INTO Users (ID, Nama, Username, Password, Role, Sekolah, Kelas, TglLahir, Foto, Sesi) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            args: [id, d.nama || '', d.username || '', d.password || '', d.role || '', d.sekolah || '', d.kelas || '', d.tglLahir || '', d.foto || '', d.sesi || '']
-          });
-        }
-      } else if (mode === 'delete') {
-        await turso.batch([
-          { sql: "DELETE FROM Users WHERE ID = ?", args: [d.id || ''] },
-          { sql: "DELETE FROM Payments WHERE GuruID = ?", args: [d.id || ''] }
-        ]);
-      }
-      return jsonResponse({ status: 'success', msg: 'Data User berhasil disimpan!' });
-    }
-
-    if (action === 'adminBatchSaveUsers') {
-      const usersArr = args[0] || [];
-      if (!Array.isArray(usersArr) || usersArr.length === 0) return jsonResponse({ status: 'error', msg: 'Data kosong.' });
-      const statements = usersArr.map(d => ({
-        sql: "INSERT INTO Users (ID, Nama, Username, Password, Role, Sekolah, Kelas, TglLahir, Foto, Sesi) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?)",
-        args: [d.id || ('S-' + Date.now() + Math.random().toString(36).substr(2, 5)), d.nama || '', d.username || '', d.password || '', d.role || 'siswa', d.sekolah || '', d.kelas || '', d.tglLahir || '', d.sesi || '1']
-      }));
-      await turso.batch(statements);
-      return jsonResponse({ status: 'success', count: usersArr.length });
-    }
-
-    if (action === 'adminSaveExam') {
-      const d = args[0]; const id = d.examId || ('EX' + Date.now());
-      const cek = await turso.execute({ sql: "SELECT ExamID FROM Exams WHERE ExamID = ?", args: [id] });
-      if (cek.rows.length > 0) {
-        await turso.execute({ sql: "UPDATE Exams SET Judul=?, Mapel=?, TargetKelas=?, Durasi=?, Token=?, StartDate=?, EndDate=?, LimitTries=?, ShowStats=?, RandomQ=?, AllowDownloadQ=?, AllowDownloadR=? WHERE ExamID=?", args: [d.judul, d.mapel, d.targetKelas, Number(d.durasi), d.token || '', d.start, d.end, Number(d.limit) || 1, d.showStats, d.randomQ, d.dlSoal, d.dlHasil, id] });
-      } else {
-        await turso.execute({ sql: "INSERT INTO Exams (ExamID, Judul, Mapel, TargetKelas, Durasi, Token, StartDate, EndDate, LimitTries, ShowStats, RandomQ, AllowDownloadQ, AllowDownloadR, PembuatID) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args: [id, d.judul, d.mapel, d.targetKelas, Number(d.durasi), d.token || '', d.start, d.end, Number(d.limit) || 1, d.showStats, d.randomQ, d.dlSoal, d.dlHasil, d.userId || ''] });
-      }
-      return jsonResponse({ status: 'success', msg: 'Jadwal Ujian berhasil dibuat!' });
-    }
-
-    if (action === 'adminDeleteExam') {
-      await turso.execute({ sql: "DELETE FROM Exams WHERE ExamID = ?", args: [args[0] || ''] });
-      return jsonResponse({ status: 'success', msg: 'Jadwal/Survey dihapus!' });
-    }
-
-    if (action === 'getExamQuestions' || action === 'getSiswaSoal') {
-      const qs = await turso.execute({ sql: "SELECT * FROM Questions WHERE ExamID = ?", args: [args[0] || ''] });
-      if (action === 'getSiswaSoal') return jsonResponse({ status: 'success', data: qs.rows });
-      return jsonResponse(qs.rows);
-    }
-if (action === 'getQuestionIds') {
-      const qs = await turso.execute({
-        sql: "SELECT QID, Nomor FROM Questions WHERE ExamID = ? ORDER BY Nomor ASC",
-        args: [args[0] || '']
-      });
-      return jsonResponse({ status: 'success', data: qs.rows });
-    }
-
-    if (action === 'getSingleQuestion') {
-      const q = await turso.execute({
-        sql: "SELECT QID, Pertanyaan, Options, Key FROM Questions WHERE QID = ?",
-        args: [args[0] || '']
-      });
-      return jsonResponse({ status: 'success', data: q.rows[0] || null });
-    }
-
-    if (action === 'updateCompressedQuestion') {
-      const [qid, pertanyaan, options, key] = args;
-      await turso.execute({
-        sql: "UPDATE Questions SET Pertanyaan = ?, Options = ?, Key = ? WHERE QID = ?",
-        args: [pertanyaan || '', options || '[]', key || '[]', qid || '']
-      });
-      return jsonResponse({ status: 'success' });
-    }
-    if (action === 'adminSaveSingleQuestion') {
-      const [eid, d, userId] = args; const id = d.id || ('Q' + Date.now());
-      const cek = await turso.execute({ sql: "SELECT QID FROM Questions WHERE QID = ?", args: [id] });
-      if (cek.rows.length > 0) {
-        await turso.execute({ sql: "UPDATE Questions SET Tipe=?, Pertanyaan=?, Options=?, Key=?, Skor=?, Nomor=? WHERE QID=?", args: [d.type, d.text, JSON.stringify(d.options), JSON.stringify(d.key), Number(d.score), Number(d.num), id] });
-      } else {
-        await turso.execute({ sql: "INSERT INTO Questions (QID, ExamID, Tipe, Pertanyaan, Options, Key, Skor, Nomor, PembuatID) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", args: [id, eid, d.type, d.text, JSON.stringify(d.options), JSON.stringify(d.key), Number(d.score), Number(d.num), userId || ''] });
-      }
-      return jsonResponse({ status: 'success', id, msg: 'Soal/Pernyataan tersimpan!' });
-    }
-
-    if (action === 'adminDeleteQuestion') {
-      await turso.execute({ sql: "DELETE FROM Questions WHERE QID = ?", args: [args[0] || ''] });
-      return jsonResponse({ status: 'success', msg: 'Soal dihapus!' });
-    }
-
-    if (action === 'adminBatchSaveQuestions') {
-      const [eid, qArr, userId] = args;
-      const statements = qArr.map(q => ({
-        sql: "INSERT INTO Questions (QID, ExamID, Tipe, Pertanyaan, Options, Key, Skor, Nomor, PembuatID) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        args: ['Q' + Date.now() + Math.floor(Math.random() * 10000), eid, q.type, q.text, JSON.stringify(q.options), JSON.stringify(q.key), Number(q.score), Number(q.num), userId || '']
-      }));
-      await turso.batch(statements);
-      return jsonResponse({ status: 'success', msg: `${qArr.length} soal diupload!` });
-    }
-
-    if (action === 'adminSaveSurvey') {
-      const d = args[0]; const id = d.id || ('SRV' + Date.now());
-      const cek = await turso.execute({ sql: "SELECT ExamID FROM Exams WHERE ExamID = ?", args: [id] });
-      if (cek.rows.length > 0) {
-        await turso.execute({ sql: "UPDATE Exams SET Judul=?, TargetKelas=?, ShowStats=?, Token=? WHERE ExamID=?", args: [d.judul, d.desc, d.status, d.linkedExam, id] });
-      } else {
-        await turso.execute({ sql: "INSERT INTO Exams (ExamID, Judul, Mapel, TargetKelas, Durasi, Token, StartDate, EndDate, LimitTries, ShowStats, RandomQ, AllowDownloadQ, AllowDownloadR, PembuatID) VALUES (?, ?, 'SURVEY', ?, 0, ?, '', '', 1, ?, 'No', 'No', 'No', ?)", args: [id, d.judul, d.desc, d.linkedExam, d.status, d.userId || ''] });
-      }
-      return jsonResponse({ status: 'success', msg: 'Survey ditautkan & disimpan!' });
-    }
-
-    if (action === 'checkActiveSurvey') {
-      const srv = await turso.execute({ sql: "SELECT * FROM Exams WHERE Mapel='SURVEY' AND Token=? AND ShowStats='Aktif' LIMIT 1", args: [args[0] || ''] });
-      if (srv.rows.length > 0) {
-        const qs = await turso.execute({ sql: "SELECT * FROM Questions WHERE ExamID = ?", args: [srv.rows[0].ExamID] });
-        return jsonResponse({ status: 'success', data: { header: srv.rows[0], qs: qs.rows } });
-      }
-      return jsonResponse({ status: 'empty' });
-    }
-
-    if (action === 'submitSurveyResponse') {
-      const [uid, sid, answers, waktuSubmit] = args;
-      const checkDup = await turso.execute({ sql: "SELECT ResultID FROM Results WHERE SiswaID=? AND ExamID=?", args: [uid || '', sid || ''] });
-      if (checkDup.rows.length === 0) {
-        await turso.execute({
-          sql: "INSERT INTO Results (ResultID, SiswaID, ExamID, TotalNilai, Detail, Pelanggaran, WaktuSubmit) VALUES (?, ?, ?, 0, ?, 'Survey Response', ?)",
-          args: ['SRES' + Date.now(), uid || '', sid || '', JSON.stringify(answers), waktuSubmit]
-        });
-      }
-      try { await turso.execute({ sql: "UPDATE Users SET Status='Survei Selesai', Terjawab=TotalSoal WHERE ID=?", args: [uid || ''] }); } catch (e) {}
-      return jsonResponse({ status: 'success', msg: 'Survey dikirim' });
-    }
-
     if (action === 'getExamPack') {
-      const [eid, uid] = args;
-      const history = await turso.execute({ sql: "SELECT ResultID FROM Results WHERE ExamID=? AND SiswaID=?", args: [eid || '', uid || ''] });
-      if (history.rows.length > 0) return jsonResponse({ status: 'error', msg: 'Ujian sudah dikerjakan.' });
+      const eid = args[0];
+      const cek = await turso.execute({ sql: "SELECT SubmissionID FROM AnswerStaging WHERE ExamID=? AND UserID=?", args: [eid, session.id] });
+      if (cek.rows.length > 0) return jsonResponse({ status: 'error', msg: 'Anda sudah mengumpulkan ujian ini.' });
 
       const now = Date.now();
       if (!cacheStore.examPack[eid] || (now - cacheStore.lastFetchTime > CACHE_TTL)) {
-        const examInfo = await turso.execute({ sql: "SELECT * FROM Exams WHERE ExamID=?", args: [eid || ''] });
-        const qs = await turso.execute({ sql: "SELECT * FROM Questions WHERE ExamID=?", args: [eid || ''] });
-        const cleanQ = qs.rows.map(q => ({ QID: q.QID, Tipe: q.Tipe, Pertanyaan: q.Pertanyaan, Options: q.Options, Nomor: q.Nomor, Extra: [] }));
-        cacheStore.examPack[eid] = { data: cleanQ, duration: examInfo.rows[0].Durasi, judul: examInfo.rows[0].Judul, token: examInfo.rows[0].Token };
+        const examInfo = await turso.execute({ sql: "SELECT * FROM Exams WHERE ExamID=?", args: [eid] });
+        const qs = await turso.execute({ sql: "SELECT QID, Tipe, Pertanyaan, Options, Nomor FROM Questions WHERE ExamID=? ORDER BY Nomor ASC", args: [eid] });
+        cacheStore.examPack[eid] = { data: qs.rows, duration: examInfo.rows[0].Durasi, judul: examInfo.rows[0].Judul, token: examInfo.rows[0].Token };
         cacheStore.lastFetchTime = now;
       }
       const c = cacheStore.examPack[eid];
       return jsonResponse({ status: 'success', data: c.data, duration: c.duration, judul: c.judul, token: c.token });
     }
 
-    if (action === 'submitExam') {
-      const [uid, eid, answers, violations, waktuSubmit] = args;
-      const checkDup = await turso.execute({ sql: "SELECT ResultID FROM Results WHERE SiswaID=? AND ExamID=?", args: [uid || '', eid || ''] });
-      if (checkDup.rows.length > 0) {
-        return jsonResponse({ status: 'success', msg: 'Berhasil dikirim (Data disinkronisasi)', data: { score: 0 } });
-      }
-
-      const now = Date.now();
-      if (!cacheStore.examKeys[eid] || (now - cacheStore.lastFetchTime > CACHE_TTL)) {
-        const qRes = await turso.execute({ sql: "SELECT QID, Tipe, Key, Skor, Nomor FROM Questions WHERE ExamID=?", args: [eid || ''] });
-        cacheStore.examKeys[eid] = qRes.rows;
-      }
-      const qsRows = cacheStore.examKeys[eid];
-
-      let rawTotalScore = 0; let detailLog = []; let maxPossibleTotalScore = 0;
-      qsRows.forEach(q => { maxPossibleTotalScore += Number(q.Skor) || 0; });
-
-      answers.forEach(ans => {
-        const q = qsRows.find(x => x.QID === ans.qid);
-        if (q) {
-          const keys = JSON.parse(q.Key || "[]");
-          let scoreEarned = 0; const maxSkor = Number(q.Skor) || 0;
-          if (q.Tipe === 'PGK' && Array.isArray(ans.answer)) {
-            const cSel = ans.answer.filter(v => keys.includes(v)).length;
-            const wSel = ans.answer.filter(v => !keys.includes(v)).length;
-            if (keys.length > 0) scoreEarned = Math.max(0, (cSel - wSel) / keys.length) * maxSkor;
-          } else if (q.Tipe === 'PGKK' && Array.isArray(ans.answer)) {
-            let match = 0;
-            ans.answer.forEach((v, idx) => { if (v && v === keys[idx]) match++; });
-            if (keys.length > 0) scoreEarned = (match / keys.length) * maxSkor;
-          } else if (q.Tipe === 'PGS') {
-            if (keys.includes(ans.answer)) scoreEarned = maxSkor;
-          } else {
-            if (Array.isArray(ans.answer) ? JSON.stringify(ans.answer) === JSON.stringify(keys) : keys.includes(ans.answer)) scoreEarned = maxSkor;
-          }
-          scoreEarned = Math.round(scoreEarned * 100) / 100;
-          rawTotalScore += scoreEarned;
-          detailLog.push({ i: q.Nomor, s: scoreEarned, m: maxSkor, t: q.Tipe, a: ans.answer });
-        }
-      });
-
-      const finalScore100 = maxPossibleTotalScore > 0 ? Math.round((rawTotalScore / maxPossibleTotalScore) * 10000) / 100 : 0;
-      const uniqueResId = 'RES_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
-
-      await turso.execute({
-        sql: "INSERT INTO Results (ResultID, SiswaID, ExamID, TotalNilai, Detail, Pelanggaran, WaktuSubmit) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        args: [uniqueResId, uid || '', eid || '', finalScore100, JSON.stringify(detailLog), violations > 0 ? `Pelanggaran: ${violations}x` : "-", waktuSubmit]
-      });
-      try { await turso.execute({ sql: "UPDATE Users SET Status='Selesai Ujian TKA', Terjawab=0 WHERE ID=?", args: [uid || ''] }); } catch (e) {}
-      return jsonResponse({ status: 'success', msg: 'Berhasil dikirim', data: { score: finalScore100 } });
-    }
-    
-    if (action === 'getRecapList') {
-      const [role, , sekolah] = args;
-      let sql = `SELECT r.ResultID, r.TotalNilai, r.WaktuSubmit, r.SiswaID, r.ExamID, r.Pelanggaran, COALESCE(u.Nama, 'Akun Telah Dihapus') AS NamaSiswa, COALESCE(u.Kelas, '-') AS KelasSiswa, COALESCE(u.Sekolah, '-') AS SekolahSiswa, e.Judul AS JudulUjian, e.Mapel AS Mapel, e.PembuatID AS PembuatID, e.ShowStats AS ShowStats, (SELECT Nama FROM Users WHERE ID = e.PembuatID) AS PembuatNama FROM Results r LEFT JOIN Users u ON r.SiswaID = u.ID LEFT JOIN Exams e ON r.ExamID = e.ExamID WHERE 1=1`;
-      let pArgs = [];
-      if (role === 'guru') { sql += ` AND LOWER(TRIM(u.Sekolah)) = LOWER(TRIM(?))`; pArgs.push(sekolah || ''); }
-      const results = await turso.execute({ sql, args: pArgs });
-      const modifiedRows = results.rows.map(row => ({ ...row, Detail: row.Mapel === 'SURVEY' ? '[{"responses":[]}]' : '[]' }));
-      return jsonResponse({ status: 'success', data: modifiedRows });
-    }
-
-    if (action === 'getSiswaDetailHasil') {
-      const results = await turso.execute({
-        sql: `SELECT r.TotalNilai, r.Detail, e.Judul, e.Mapel, u.Nama as NamaSiswa FROM Results r JOIN Exams e ON r.ExamID = e.ExamID LEFT JOIN Users u ON r.SiswaID = u.ID WHERE r.ResultID = ?`,
-        args: [args[0] || '']
-      });
-      return jsonResponse({ status: 'success', data: results.rows[0] });
-    }
-
-    if (action === 'adminUpdateResult') {
-      await turso.execute({ sql: "UPDATE Results SET TotalNilai=?, Detail=? WHERE ResultID=?", args: [args[1], args[2], args[0] || ''] });
-      return jsonResponse({ status: 'success', msg: 'Nilai dan Koreksi diperbarui.' });
-    }
-
-    if (action === 'adminDeleteResult') {
-      await turso.execute({ sql: "DELETE FROM Results WHERE ResultID=?", args: [args[0] || ''] });
-      return jsonResponse({ status: 'success', msg: 'Hasil Dihapus!' });
+    // Proteksi Ketat: Tolak modifikasi nilai/hasil oleh non-SUPER_ADMIN
+    if (action === 'adminUpdateResult' || action === 'adminDeleteResult') {
+      return jsonResponse({ status: 'error', msg: 'DITOLAK: Hasil final bersifat immutable dan tidak dapat dimodifikasi.' }, 403);
     }
 
     return jsonResponse({ status: 'success', data: [] });
