@@ -199,6 +199,7 @@
           const user = result.data;
           user.LogoUrl = result.logo;
           localStorage.setItem('cbt_user', JSON.stringify(user));
+          localStorage.setItem('cbt_token', result.token); // <-- Tambahkan baris ini
           window.location.href = '/dashboard.html';
         } else {
           alert('Gagal Login: ' + result.msg);
