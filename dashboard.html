@@ -99,6 +99,7 @@
             <li><a onclick="loadPage('admin-survey')" class="nav-link"><i class="fas fa-clipboard-check me-3"></i>Manajemen Survei</a></li>
             <li><a onclick="loadPage('hasil-rekap')" class="nav-link"><i class="fas fa-chart-bar me-3"></i>Hasil Nilai</a></li>
             <li><a onclick="loadPage('admin-administrasi')" class="nav-link text-info"><i class="fas fa-print me-3"></i>Administrasi</a></li>
+            <li><a onclick="loadPage('sync-madrasah')" class="nav-link text-warning"><i class="fas fa-sync me-3"></i>Sinkronisasi Jawaban</a></li>
             <li><a onclick="handleResetCache()" class="nav-link text-warning"><i class="fas fa-bolt me-3"></i>Reset Cache</a></li>
         </ul>        
         
@@ -109,6 +110,7 @@
             <li><a onclick="loadPage('admin-ujian')" class="nav-link"><i class="fas fa-file-alt me-3"></i>Bank Soal TKA</a></li>
             <li><a onclick="loadPage('hasil-rekap')" class="nav-link"><i class="fas fa-poll me-3"></i>Hasil Nilai</a></li>
             <li><a onclick="loadPage('admin-administrasi')" class="nav-link text-info"><i class="fas fa-print me-3"></i>Administrasi</a></li>
+            <li><a onclick="loadPage('sync-madrasah')" class="nav-link text-warning"><i class="fas fa-sync me-3"></i>Sinkronisasi Jawaban</a></li>
         </ul>
 
         <!-- Menu Siswa -->
@@ -659,7 +661,14 @@ function loadPage(page) {
         .getAdminData(user.Role || '', user.ID || '', user.Kelas || '', user.Sekolah || '');
         return;
     }
-    
+    if (page === 'sync-madrasah') {
+  showLoad(true);
+  google.script.run
+    .withSuccessHandler(r => { showLoad(false); renderSyncDashboard(r.data); })
+    .withFailureHandler(err => { showLoad(false); Swal.fire('Error', err.message, 'error'); })
+    .getMadrasahSyncDashboard();
+  return;
+}
     showLoad(true);
     google.script.run
     .withSuccessHandler(res => {
