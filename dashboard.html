@@ -680,7 +680,89 @@ function loadPage(page) {
     })
     .getDashboardData(user.Role || '', user.ID || '', user.Kelas || '', user.Sekolah || '');
 }
+function renderSyncDashboard(d) {
+    if (!d || !d.summary) {
+        $('#content-area').html('<div class="alert alert-warning">Data sinkronisasi belum tersedia.</div>');
+        return;
+    }
+    const s = d.summary;
+    const rows = d.rows || [];
 
+    let h = `
+    <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-3">
+        <div>
+            <h5 class="fw-bold text-primary mb-0"><i class="fas fa-sync me-2"></i>Monitoring & Sinkronisasi Jawaban</h5>
+            <p class="small text-muted m-0">Madrasah ID: <b>${d.madrasahId}</b></p>
+        </div>
+        <button class="btn btn-success rounded-pill px-4 fw-bold shadow-sm" onclick="triggerBatchSync('${d.madrasahId}')">
+            <i class="fas fa-cloud-upload-alt me-2"></i> Jalankan Sinkronisasi Batch (25 Data)
+        </button>
+    </div>
+
+    <div class="row g-3 mb-4 text-center">
+        <div class="col-6 col-md-2"><div class="card p-3 border-0 shadow-sm rounded-4"><small class="text-muted">Total Peserta</small><h4 class="fw-bold text-dark m-0">${s.totalPeserta}</h4></div></div>
+        <div class="col-6 col-md-2"><div class="card p-3 border-0 shadow-sm rounded-4"><small class="text-muted">Sudah Submit</small><h4 class="fw-bold text-primary m-0">${s.sudahSubmit}</h4></div></div>
+        <div class="col-6 col-md-2"><div class="card p-3 border-0 shadow-sm rounded-4 bg-warning bg-opacity-10"><small class="text-warning fw-bold">Antrean (Queued)</small><h4 class="fw-bold text-warning m-0">${s.queued}</h4></div></div>
+        <div class="col-6 col-md-2"><div class="card p-3 border-0 shadow-sm rounded-4 bg-success bg-opacity-10"><small class="text-success fw-bold">Finalized</small><h4 class="fw-bold text-success m-0">${s.finalized}</h4></div></div>
+        <div class="col-6 col-md-2"><div class="card p-3 border-0 shadow-sm rounded-4 bg-danger bg-opacity-10"><small class="text-danger fw-bold">Gagal (Failed)</small><h4 class="fw-bold text-danger m-0">${s.failed}</h4></div></div>
+        <div class="col-6 col-md-2"><div class="card p-3 border-0 shadow-sm rounded-4 bg-secondary bg-opacity-10"><small class="text-secondary fw-bold">Konflik</small><h4 class="fw-bold text-secondary m-0">${s.conflict}</h4></div></div>
+    </div>
+
+    <div class="card border-0 shadow-sm rounded-4 overflow-hidden">
+        <div class="card-body p-0">
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0 text-center">
+                    <thead class="table-light">
+                        <tr>
+                            <th class="text-start">Nama Siswa</th>
+                            <th>UserID</th>
+                            <th>ExamID</th>
+                            <th>Waktu Submit</th>
+                            <th>Status Staging</th>
+                            <th>Status Antrean</th>
+                            <th>Retry</th>
+                        </tr>
+                    </thead>
+                    <tbody>`;
+
+    if (rows.length === 0) {
+        h += `<tr><td colspan="7" class="text-muted py-4">Belum ada jawaban siswa yang masuk ke staging.</td></tr>`;
+    } else {
+        rows.forEach(r => {
+            const badgeColor = r.StagingStatus === 'FINALIZED' ? 'success' : (r.StagingStatus === 'FAILED' || r.StagingStatus === 'CONFLICT' ? 'danger' : 'warning text-dark');
+            h += `<tr>
+                <td class="text-start fw-bold">${r.NamaSiswa || '-'}</td>
+                <td class="small">${r.UserID}</td>
+                <td class="small">${r.ExamID}</td>
+                <td class="small text-muted">${r.ClientTime || '-'}</td>
+                <td><span class="badge bg-${badgeColor} rounded-pill px-3">${r.StagingStatus}</span></td>
+                <td><span class="badge bg-light text-dark border rounded-pill px-3">${r.QueueStatus || '-'}</span></td>
+                <td>${r.RetryCount || 0}</td>
+            </tr>`;
+        });
+    }
+
+    h += `</tbody></table></div></div></div>`;
+    $('#content-area').html(h);
+}
+
+function triggerBatchSync(madrasahId) {
+    showLoad(true);
+    google.script.run
+    .withSuccessHandler(res => {
+        showLoad(false);
+        if (res.status === 'success') {
+            Swal.fire('Sinkronisasi Selesai', res.msg, 'success').then(() => loadPage('sync-madrasah'));
+        } else {
+            Swal.fire('Gagal', res.msg || 'Terjadi kesalahan.', 'error');
+        }
+    })
+    .withFailureHandler(err => {
+        showLoad(false);
+        Swal.fire('Error', err.message || 'Gagal menghubungi server.', 'error');
+    })
+    .runMadrasahBatchSync(madrasahId, 25);
+}
 // ==========================================
 // RENDER HALAMAN PERSETUJUAN GURU (KHUSUS ADMIN)
 // ==========================================
@@ -2892,48 +2974,82 @@ function processSubmission(retryCount = 0) {
 }
 
 function changeFontSize(size) { $('.q-content').css('font-size', size + 'px'); }
-
 function runExam(qs, dur, isResume) {
-// PERBAIKAN: Reset status pengiriman & tombol selesai setiap kali ujian dimulai/dilanjutkan examSubmitting = false; isExamFinished = false; violationLock = false; $('#btn-finish').prop('disabled', false).html('<i class="fas fa-check-circle me-2"></i> Selesai Ujian');
-    $('#view-dashboard').addClass('hidden'); $('#view-exam').removeClass('hidden'); $('body').addClass('exam-mode');
-    const c = $('#q-slides-container'); const g = $('#nav-grid'); c.empty(); g.empty();
-    qs.forEach((q,i) => {
+    if (!qs || qs.length === 0) {
+        return Swal.fire('Soal Kosong', 'Belum ada soal yang tersedia untuk ujian ini.', 'warning');
+    }
+
+    // 1. Reset status pengiriman, keamanan, tombol selesai, dan warna timer
+    examSubmitting = false;
+    isExamFinished = false;
+    violationLock = false;
+    $('#btn-finish').prop('disabled', false).html('<i class="fas fa-check-circle me-2"></i> Selesai Ujian');
+    $('#timer-disp').parent().removeClass('bg-danger text-white border-white').addClass('bg-white text-danger border-danger');
+
+    $('#view-dashboard').addClass('hidden');
+    $('#view-exam').removeClass('hidden');
+    $('body').addClass('exam-mode');
+
+    const c = $('#q-slides-container');
+    const g = $('#nav-grid');
+    c.empty();
+    g.empty();
+
+    // 2. Render seluruh soal
+    qs.forEach((q, i) => {
+        const tipe = String(q.Tipe || '');
+        let opts = [];
+        try { opts = JSON.parse(q.Options || '[]'); } catch (e) { opts = []; }
+
         let inp = '';
-        if(q.Tipe==='PGKK') {
-            const opts = JSON.parse(q.Options||"[]");
+        if (tipe === 'PGKK') {
             inp = `<table class="table table-bordered tbl-pgkk mt-3 bg-white shadow-sm rounded-4 overflow-hidden"><thead><tr class="table-light"><th>PERNYATAAN</th><th width="15%">BENAR</th><th width="15%">SALAH</th></tr></thead><tbody>`;
-            opts.forEach((o,x)=> inp+=`<tr><td><div class="opt-content px-2">${o}</div></td><td style="padding:0; vertical-align:middle;"><label class="d-flex w-100 h-100 justify-content-center align-items-center m-0 clickable-opt" style="padding: 15px;"><input class="form-check-input m-0" type="radio" name="ans-${q.QID}-${x}" value="B" onchange="saveAnsLocal('${q.QID}', 'PGKK', ${i})"></label></td><td style="padding:0; vertical-align:middle;"><label class="d-flex w-100 h-100 justify-content-center align-items-center m-0 clickable-opt" style="padding: 15px;"><input class="form-check-input m-0" type="radio" name="ans-${q.QID}-${x}" value="S" onchange="saveAnsLocal('${q.QID}', 'PGKK', ${i})"></label></td></tr>`);
+            opts.forEach((o, x) => {
+                inp += `<tr><td><div class="opt-content px-2">${o}</div></td><td style="padding:0; vertical-align:middle;"><label class="d-flex w-100 h-100 justify-content-center align-items-center m-0 clickable-opt" style="padding: 15px;"><input class="form-check-input m-0" type="radio" name="ans-${q.QID}-${x}" value="B" onchange="saveAnsLocal('${q.QID}', 'PGKK', ${i})"></label></td><td style="padding:0; vertical-align:middle;"><label class="d-flex w-100 h-100 justify-content-center align-items-center m-0 clickable-opt" style="padding: 15px;"><input class="form-check-input m-0" type="radio" name="ans-${q.QID}-${x}" value="S" onchange="saveAnsLocal('${q.QID}', 'PGKK', ${i})"></label></td></tr>`;
+            });
             inp += `</tbody></table>`;
-        } else if(q.Tipe==='Menjodohkan') {
-            const lItems = JSON.parse(q.Options||"[]"); const rItems = q.Extra || [];
-            inp = `<div class="match-container" id="match-area-${i}"><input type="hidden" id="ans-in-${i}" onchange="saveAnsLocal('${q.QID}', 'MATCH', ${i})"><svg class="match-svg" id="svg-${i}"></svg><div class="match-col" id="col-l-${i}">${lItems.map((t,Idx)=>`<div class="match-item match-left" data-idx="${Idx}" onclick="matchClick(${i}, 'l', ${Idx}, this)"><div class="opt-content">${t}</div></div>`).join('')}</div><div class="match-col" id="col-r-${i}">${rItems.map((t,Idx)=>`<div class="match-item match-right" data-idx="${Idx}" data-val="${encodeURIComponent(t)}" onclick="matchClick(${i}, 'r', ${Idx}, this)"><div class="opt-content">${t}</div></div>`).join('')}</div></div><div class="text-end mt-2"><button class="btn btn-sm btn-outline-warning" onclick="resetMatch(${i})">Reset Garis</button></div>`;
-        } else if(q.Tipe.includes('PG')) {
-            const opts = JSON.parse(q.Options||"[]");
-            opts.forEach(o => inp += `<label class="form-check p-3 border mb-3 rounded-4 bg-white shadow-sm clickable-opt d-flex align-items-start w-100"><input class="form-check-input flex-shrink-0" type="${q.Tipe==='PGK'?'checkbox':'radio'}" name="ans-${q.QID}" value="${encodeURIComponent(o)}" onchange="saveAnsLocal('${q.QID}', '${q.Tipe}', ${i})"><div class="ms-3 flex-grow-1 opt-content mb-0 fs-6">${o}</div></label>`);
-        } else inp = `<textarea class="form-control bg-white shadow-sm border-0 rounded-4" rows="6" name="ans-${q.QID}" onchange="saveAnsLocal('${q.QID}', 'ESSAY', ${i})" placeholder="Ketik jawaban Anda dengan lengkap di sini..."></textarea>`;
-        c.append(`<div class="q-slide hidden" id="sl-${i}" data-qid="${q.QID}" data-type="${q.Tipe}"><div class="mb-5 q-content" style="font-size: 16px; line-height: 1.8;">${q.Pertanyaan}</div>${inp}</div>`);
-        g.append(`<button id="nb-${i}" class="q-nav-btn shadow-sm ${i===0?'active-q':''}" onclick="jump(${i})">${i+1}</button>`);
+        } else if (tipe === 'Menjodohkan') {
+            const rItems = q.Extra || [];
+            inp = `<div class="match-container" id="match-area-${i}"><input type="hidden" id="ans-in-${i}" onchange="saveAnsLocal('${q.QID}', 'MATCH', ${i})"><svg class="match-svg" id="svg-${i}"></svg><div class="match-col" id="col-l-${i}">${opts.map((t, Idx) => `<div class="match-item match-left" data-idx="${Idx}" onclick="matchClick(${i}, 'l', ${Idx}, this)"><div class="opt-content">${t}</div></div>`).join('')}</div><div class="match-col" id="col-r-${i}">${rItems.map((t, Idx) => `<div class="match-item match-right" data-idx="${Idx}" data-val="${encodeURIComponent(t)}" onclick="matchClick(${i}, 'r', ${Idx}, this)"><div class="opt-content">${t}</div></div>`).join('')}</div></div><div class="text-end mt-2"><button class="btn btn-sm btn-outline-warning" onclick="resetMatch(${i})">Reset Garis</button></div>`;
+        } else if (tipe.includes('PG')) {
+            opts.forEach(o => {
+                inp += `<label class="form-check p-3 border mb-3 rounded-4 bg-white shadow-sm clickable-opt d-flex align-items-start w-100"><input class="form-check-input flex-shrink-0" type="${tipe === 'PGK' ? 'checkbox' : 'radio'}" name="ans-${q.QID}" value="${encodeURIComponent(o)}" onchange="saveAnsLocal('${q.QID}', '${tipe}', ${i})"><div class="ms-3 flex-grow-1 opt-content mb-0 fs-6">${o}</div></label>`;
+            });
+        } else {
+            inp = `<textarea class="form-control bg-white shadow-sm border-0 rounded-4" rows="6" name="ans-${q.QID}" onchange="saveAnsLocal('${q.QID}', 'ESSAY', ${i})" placeholder="Ketik jawaban Anda dengan lengkap di sini..."></textarea>`;
+        }
+
+        c.append(`<div class="q-slide hidden" id="sl-${i}" data-qid="${q.QID}" data-type="${tipe}"><div class="mb-5 q-content" style="font-size: 16px; line-height: 1.8;">${q.Pertanyaan}</div>${inp}</div>`);
+        g.append(`<button id="nb-${i}" class="q-nav-btn shadow-sm ${i === 0 ? 'active-q' : ''}" onclick="jump(${i})">${i + 1}</button>`);
     });
-    restoreAnswers(qs); jump(0);
+
+    restoreAnswers(qs);
+    jump(0);
     applyMathJax();
 
+    // 3. Pengaturan Timer Ujian
     let durMins = parseFloat(dur);
-    if (isNaN(durMins) || durMins <= 0) durMins = 60; 
+    if (isNaN(durMins) || durMins <= 0) durMins = 60;
 
     let startTime = Date.now();
-    if(isResume) { 
-        const storedState = JSON.parse(localStorage.getItem('cbt_active_exam') || '{}'); 
-        if(storedState && storedState.start) startTime = storedState.start; 
+    if (isResume) {
+        try {
+            const storedState = JSON.parse(localStorage.getItem('cbt_active_exam') || '{}');
+            if (storedState && storedState.start) startTime = storedState.start;
+        } catch (e) {}
     }
     const endTime = startTime + (durMins * 60000);
-    
+
     clearInterval(timerInt);
     timerInt = setInterval(() => {
         const diff = Math.floor((endTime - Date.now()) / 1000);
-        if(diff <= 0) { 
+        if (diff <= 0) {
             clearInterval(timerInt);
             $('#timer-disp').text('HABIS');
-            if(!isExamFinished) {
+            if (!isExamFinished) {
+                isExamFinished = true;
+                disableSecurity();
+                stopBeep();
                 Swal.fire({
                     title: 'WAKTU HABIS!',
                     text: 'Waktu pengerjaan telah selesai. Jawaban Anda akan otomatis dikirim dan disimpan.',
@@ -2944,21 +3060,20 @@ function runExam(qs, dur, isResume) {
                 });
                 setTimeout(() => { submitExamButton(true); }, 3000);
             }
-        }
-        else { 
-            let hours = Math.floor(diff / 3600);
-            let minutes = Math.floor((diff % 3600) / 60);
-            let seconds = diff % 60;
-            
+        } else {
+            const hours = Math.floor(diff / 3600);
+            const minutes = Math.floor((diff % 3600) / 60);
+            const seconds = diff % 60;
+
             let timeString = '';
-            if (hours > 0) {
-                timeString += (hours < 10 ? '0' : '') + hours + ':';
-            }
+            if (hours > 0) timeString += (hours < 10 ? '0' : '') + hours + ':';
             timeString += (minutes < 10 ? '0' : '') + minutes + ':' + (seconds < 10 ? '0' : '') + seconds;
-            
-            $('#timer-disp').text(timeString); 
-            
-            if(diff < 300) $('#timer-disp').parent().removeClass('border-danger text-danger bg-white').addClass('bg-danger text-white border-white shadow'); 
+
+            $('#timer-disp').text(timeString);
+
+            if (diff < 300) {
+                $('#timer-disp').parent().removeClass('border-danger text-danger bg-white').addClass('bg-danger text-white border-white shadow');
+            }
         }
     }, 1000);
 }
